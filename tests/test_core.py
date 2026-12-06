@@ -96,6 +96,34 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(r.root.size, before - node.size)
         self.assertIsNone(r.find(os.path.join(self.d, "b")))
 
+    def test_files_sorted_largest_first(self):
+        for backend in ("python", "find") + (("native",) if scanner._native else ()):
+            r = scanner.scan(self.d, backend=backend)
+            sizes = [f.asize for f in r.files]
+            self.assertEqual(sizes, sorted(sizes, reverse=True), backend)
+            self.assertEqual([f.name for f in scanner.large_files(r, 3 << 20)],
+                             ["ancient.dat"], backend)
+
+    def test_discard_matches_full_recompute(self):
+        r = scanner.scan(self.d)
+        node = r.find(os.path.join(self.d, "b"))
+        scanner.remove_node(node)
+        r.discard([node])
+        incremental = {k: list(v) for k, v in r.types.items()}
+        r.compute_summary()
+        self.assertEqual(incremental, r.types)
+        self.assertNotIn("two.bin", [f.name for f in r.top_files])
+
+    def test_break_cycles(self):
+        r = scanner.scan(self.d)
+        node = r.find(os.path.join(self.d, "proj"))
+        child = node.children[0]
+        scanner.break_cycles(node)
+        self.assertIsNone(child.parent)
+        self.assertEqual(node.children, [])
+        scanner.dispose(r)
+        self.assertIsNone(r.root)
+
     def test_protection(self):
         for p in ("/", "/usr", "/usr/bin/ls", "/etc/passwd", os.path.expanduser("~"), "/home"):
             self.assertIsNotNone(deleter.protection_reason(p), p)

@@ -1,7 +1,8 @@
 """Filesystem scanner (ncdu-style): builds an in-memory tree with disk usage."""
 
-import heapq
+from operator import attrgetter
 import concurrent.futures
+import gc
 import os
 import re
 import shutil
@@ -121,10 +122,32 @@ class ScanStats:
         self.started = time.time()
 
 
+def ext_key(name):
+    """Extension used for the file-type summary ("" if none, "tar" for .tar.gz etc.).
+
+    Must match extension_of() in native/walker.cpp.
+    """
+    i = name.rfind(".")
+    if i <= 0:
+        return ""
+    ext = name[i + 1:]
+    if ext in _TAR_LIKE and name[:i].lower().endswith(".tar"):
+        return "tar"
+    return ext
+
+
+_by_size = attrgetter("asize")
+
+
 class ScanResult:
-    def __init__(self, root, files, errors, skipped, duration, one_fs):
+    """A finished scan. Invariant: `files` (regular files) is sorted by apparent size,
+    largest first, so size-threshold queries stop early. Deleted nodes stay in `files`
+    with gone=True and are skipped by every query."""
+
+    def __init__(self, root, files, errors, skipped, duration, one_fs, by_ext=None,
+                 files_sorted=False):
         self.root = root
-        self.files = files          # all regular file nodes
+        self.files = files          # regular file nodes, largest first
         self.errors = errors        # [(path, message)]
         self.skipped = skipped      # [(path, reason)]
         self.duration = duration
@@ -134,28 +157,50 @@ class ScanResult:
         self.seen_inodes = set()
         self.prune = set()
         self.backend = "python"
-        self.compute_summary()
+        self.timings = {}
+        if not files_sorted:
+            self.files.sort(key=_by_size, reverse=True)
+        if by_ext is None:
+            self.compute_summary()
+        else:
+            self.by_ext = by_ext
+            self._refresh_types()
 
     def compute_summary(self):
+        """Recompute the per-extension summary from scratch (after a graft)."""
         self.files = files = [f for f in self.files if not f.gone]
-        # Group by raw extension first (few distinct values), then map to categories.
         by_ext = {}
         get = by_ext.get
-        tar_like = _TAR_LIKE
         for f in files:
-            name = f.name
-            i = name.rfind(".")
-            ext = name[i + 1:] if i > 0 else ""
-            if ext in tar_like and name[:i].lower().endswith(".tar"):
-                ext = "tar"
+            ext = ext_key(f.name)
             t = get(ext)
             if t is None:
                 by_ext[ext] = [f.size, 1]
             else:
                 t[0] += f.size
                 t[1] += 1
+        self.by_ext = by_ext
+        self._refresh_types()
+
+    def discard(self, nodes):
+        """Update the summary after `nodes` (already detached by remove_node) were deleted.
+
+        Costs O(size of the deleted subtrees), not O(all files)."""
+        by_ext = self.by_ext
+        for node in nodes:
+            for n in iter_subtree(node):
+                if n.kind == "f":
+                    t = by_ext.get(ext_key(n.name))
+                    if t is not None:
+                        t[0] -= n.size
+                        t[1] -= 1
+        for ext in [e for e, t in by_ext.items() if t[1] <= 0]:
+            del by_ext[ext]
+        self._refresh_types()
+
+    def _refresh_types(self):
         types = {}
-        for ext, (size, count) in by_ext.items():
+        for ext, (size, count) in self.by_ext.items():
             cat = category_of("x." + ext) if ext else "Other"
             t = types.get(cat)
             if t is None:
@@ -164,7 +209,13 @@ class ScanResult:
                 t[0] += size
                 t[1] += count
         self.types = types
-        self.top_files = heapq.nlargest(12, self.files, key=lambda f: f.asize)
+        top = []
+        for f in self.files:
+            if not f.gone:
+                top.append(f)
+                if len(top) == 12:
+                    break
+        self.top_files = top
 
     def find(self, path):
         """Return the node for an absolute path, or None if outside the scan."""
@@ -502,17 +553,27 @@ def _scan_native(root_path, st, mounts, stats, cancel, one_fs, workers, t0):
 
     poller = threading.Thread(target=poll, daemon=True)
     poller.start()
+    # The C++ side creates millions of GC-tracked nodes at once. A collection during or
+    # right after that walks all of them (~0.5 s) and can never free any, so pause the
+    # GC for the build and then freeze the new tree out of future collections.
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
     try:
-        root, files, errors, skipped, links = walker.run()
+        root, files, errors, skipped, links, by_ext = walker.run()
     finally:
+        gc.freeze()
+        if gc_was_enabled:
+            gc.enable()
         done.set()
         poller.join()
     if root is None or (cancel is not None and cancel.is_set()):
         raise ScanCancelled()
     skipped = [(p, "system virtual folder" if p in ALWAYS_SKIP else
                 f"mount point ({mounts.get(p, 'other filesystem')})") for p in skipped]
-    res = ScanResult(root, files, errors, skipped, time.time() - t0, one_fs)
+    res = ScanResult(root, files, errors, skipped, time.time() - t0, one_fs, by_ext=by_ext,
+                     files_sorted=True)
     res.backend = "native"
+    res.timings = walker.timings()
     res.seen_inodes = links
     res.prune = prune
     return res
@@ -682,6 +743,7 @@ def graft(result, targets, as_admin=True, stats=None, cancel=None):
                 if q > 0:
                     result.errors.append((msg[1:q], msg[q + 1:].lstrip(": ").strip()))
     result.files.extend(new_files)
+    result.files.sort(key=_by_size, reverse=True)  # nearly sorted: Timsort merges quickly
     result.compute_summary()
     return len(targets)
 
@@ -719,13 +781,48 @@ def remove_node(node):
         n.gone = True
 
 
+def break_cycles(node):
+    """Detach a subtree's parent/children links so reference counting frees it.
+
+    Nodes point both ways, so a dropped tree is a large reference cycle that only the
+    cyclic GC could free, in one long pause. Cut top-down instead: each step frees one
+    folder's files. Safe to run in a background thread (the GIL is released between steps)
+    as long as nothing else walks the subtree.
+    """
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        kids = n.children
+        if kids:
+            n.children = [] if n.kind == "d" else None
+            stack.extend(k for k in kids if k.kind == "d")
+            del kids
+        n.parent = None
+
+
+def dispose(result):
+    """Free a whole ScanResult without a long garbage-collector pause."""
+    root = result.root
+    result.files = []
+    result.top_files = []
+    result.root = None
+    if root is not None:
+        break_cycles(root)
+
+
 def old_items(result, days, min_size, folders=False, limit=20000):
     """Files (or top-most folders) whose content has not changed for `days` days."""
     cutoff = time.time() - days * 86400
     if not folders:
-        items = [f for f in result.files
-                 if not f.gone and f.mtime < cutoff and f.asize >= min_size]
-        return heapq.nlargest(limit, items, key=lambda f: f.asize)
+        out = []
+        for f in result.files:  # largest first: stop at the size threshold
+            if f.asize < min_size:
+                break
+            if f.mtime < cutoff and not f.gone:
+                out.append(f)
+                if len(out) >= limit:
+                    break
+        return out
     out = []
     stack = [c for c in result.root.children if c.is_dir]
     while stack:
@@ -740,5 +837,12 @@ def old_items(result, days, min_size, folders=False, limit=20000):
 
 
 def large_files(result, min_size, limit=20000):
-    items = [f for f in result.files if not f.gone and f.asize >= min_size]
-    return heapq.nlargest(limit, items, key=lambda f: f.asize)
+    out = []
+    for f in result.files:  # largest first: stop at the size threshold
+        if f.asize < min_size:
+            break
+        if not f.gone:
+            out.append(f)
+            if len(out) >= limit:
+                break
+    return out

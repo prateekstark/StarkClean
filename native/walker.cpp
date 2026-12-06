@@ -7,7 +7,9 @@
 // Module API:
 //   NodeBase                  base type of starkclean.scanner.Node (C struct fields)
 //   Walker(root, skip, one_fs, threads, node_type)
-//     .run()      -> (root_node, files, errors, skipped, hardlinks); releases the GIL
+//     .run()      -> (root_node, files, errors, skipped, hardlinks, by_ext); releases the
+//                    GIL while walking. files are sorted by apparent size, largest first;
+//                    by_ext maps extension -> [disk bytes, count].
 //     .progress() -> (files, dirs, bytes, errors, current_path)
 //     .cancel()
 
@@ -20,7 +22,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cerrno>
 #include <condition_variable>
 #include <cstddef>
@@ -30,6 +34,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -169,11 +174,14 @@ struct Walk {
     dev_t root_dev = 0;
     CNode *root = nullptr;
 
+    // Scheduling: each worker walks depth-first from its own local stack and only moves
+    // work to the shared queue when another worker is idle (cheap, no lock per folder).
     std::mutex qm;
     std::condition_variable qcv;
     std::deque<Task> queue;
-    long pending = 0;
-    bool done = false;
+    std::atomic<long> pending{0};   // folders queued or in progress, local or shared
+    std::atomic<int> idle{0};       // workers waiting for shared work
+    bool done = false;              // guarded by qm
 
     std::atomic<long long> nfiles{0}, ndirs{0}, nbytes{0}, nerrors{0};
     std::atomic<bool> cancelled{false};
@@ -187,22 +195,12 @@ struct Walk {
     std::mutex ino_m;
     std::set<std::pair<unsigned long long, unsigned long long>> seen;
 
+    double t_walk = 0, t_aggregate = 0, t_build = 0;  // seconds, for profiling
+
     void error(const std::string &path, int err) {
         nerrors++;
         std::lock_guard<std::mutex> lk(err_m);
         if (errors.size() < 5000) errors.emplace_back(path, std::strerror(err));
-    }
-
-    void push_many(std::vector<Task> &tasks) {
-        if (tasks.empty()) return;
-        {
-            std::lock_guard<std::mutex> lk(qm);
-            for (auto &t : tasks) queue.push_back(std::move(t));
-            pending += (long)tasks.size();
-        }
-        if (tasks.size() == 1) qcv.notify_one();
-        else qcv.notify_all();
-        tasks.clear();
     }
 
     void process(Task &t, std::vector<Task> &out) {
@@ -219,7 +217,8 @@ struct Walk {
             close(fd);
             return;
         }
-        {
+        thread_local unsigned tick = 0;
+        if ((tick++ & 255) == 0) {  // progress display only: update now and then
             std::lock_guard<std::mutex> lk(cur_m);
             current = t.path;
         }
@@ -280,24 +279,43 @@ struct Walk {
     }
 
     void worker() {
-        std::vector<Task> out;
+        std::vector<Task> local, out;
         for (;;) {
-            Task t;
-            {
+            if (local.empty()) {
                 std::unique_lock<std::mutex> lk(qm);
+                idle++;
                 qcv.wait(lk, [&] { return !queue.empty() || done; });
-                if (queue.empty()) return;
-                t = std::move(queue.back());  // LIFO: depth-first, keeps the queue small
-                queue.pop_back();
-            }
-            if (!cancelled.load(std::memory_order_relaxed)) process(t, out);
-            push_many(out);
-            {
-                std::lock_guard<std::mutex> lk(qm);
-                if (--pending == 0) {
-                    done = true;
-                    qcv.notify_all();
+                idle--;
+                if (queue.empty()) return;  // done
+                // Take a few tasks at once to amortise the lock.
+                size_t take = std::min<size_t>(queue.size(), 4);
+                for (size_t i = 0; i < take; i++) {
+                    local.push_back(std::move(queue.front()));  // shallowest = biggest
+                    queue.pop_front();
                 }
+            }
+            Task t = std::move(local.back());
+            local.pop_back();
+            if (!cancelled.load(std::memory_order_relaxed)) process(t, out);
+            if (!out.empty()) {
+                pending.fetch_add((long)out.size(), std::memory_order_relaxed);
+                for (auto &o : out) local.push_back(std::move(o));
+                out.clear();
+            }
+            // Share half of the local stack (its shallow end) when someone is idle.
+            if (idle.load(std::memory_order_relaxed) > 0 && local.size() > 1) {
+                size_t give = local.size() / 2;
+                {
+                    std::lock_guard<std::mutex> lk(qm);
+                    for (size_t i = 0; i < give; i++) queue.push_back(std::move(local[i]));
+                }
+                local.erase(local.begin(), local.begin() + (long)give);
+                qcv.notify_all();
+            }
+            if (pending.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                std::lock_guard<std::mutex> lk(qm);
+                done = true;
+                qcv.notify_all();
             }
         }
     }
@@ -316,10 +334,13 @@ struct Walk {
         root->asize = (long long)st.st_size;
         root->mtime = root->newest = (double)st.st_mtim.tv_sec + (double)st.st_mtim.tv_nsec / 1e9;
         queue.push_back(Task{root, root_path, st.st_dev});
-        pending = 1;
+        pending.store(1);
         std::vector<std::thread> threads;
+        auto t0 = std::chrono::steady_clock::now();
         for (int i = 0; i < nthreads; i++) threads.emplace_back(&Walk::worker, this);
         for (auto &th : threads) th.join();
+        auto t1 = std::chrono::steady_clock::now();
+        t_walk = std::chrono::duration<double>(t1 - t0).count();
 
         // Post-order aggregation: collect directories parents-first, then fold upwards.
         std::vector<std::pair<CNode *, CNode *>> order;  // (dir, parent)
@@ -335,6 +356,7 @@ struct Walk {
             p->dirs += c->dirs + 1;
             if (c->newest > p->newest) p->newest = c->newest;
         }
+        t_aggregate = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
         return true;
     }
 
@@ -361,6 +383,7 @@ typedef struct {
     Walk *walk;
     PyObject *node_type;
     int running;
+    double timings[3];
 } WalkerObject;
 
 static void Walker_dealloc(PyObject *self) {
@@ -446,8 +469,28 @@ static PyObject *new_node(PyTypeObject *tp, allocfunc alloc, const CNode *c, PyO
     return (PyObject *)n;
 }
 
-// Convert the C++ tree to Python nodes; frees C++ nodes as it goes.
-static PyObject *build_tree(Walk *w, PyTypeObject *tp, PyObject *files) {
+using ExtStats = std::unordered_map<std::string, std::pair<long long, long long>>;
+
+// File extension as the file-type summary expects ("" if none, "tar" for .tar.gz etc.).
+static std::string extension_of(const std::string &name) {
+    size_t i = name.rfind('.');
+    if (i == std::string::npos || i == 0) return std::string();
+    std::string ext = name.substr(i + 1);
+    std::string low = ext;
+    for (auto &ch : low) ch = (char)tolower((unsigned char)ch);
+    if ((low == "gz" || low == "xz" || low == "bz2" || low == "zst") && i >= 4) {
+        std::string stem = name.substr(i - 4, 4);
+        for (auto &ch : stem) ch = (char)tolower((unsigned char)ch);
+        if (stem == ".tar") return "tar";
+    }
+    return ext;
+}
+
+// Convert the C++ tree to Python nodes; frees C++ nodes as it goes. Regular files are
+// collected in `files` (borrowed refs, with apparent size) and summarised per extension.
+static PyObject *build_tree(Walk *w, PyTypeObject *tp,
+                            std::vector<std::pair<long long, PyObject *>> &files,
+                            ExtStats &by_ext) {
     allocfunc alloc = (allocfunc)PyType_GetSlot(tp, Py_tp_alloc);
     PyObject *name = decode(w->root->name);
     if (!name) return nullptr;
@@ -471,9 +514,11 @@ static PyObject *build_tree(Walk *w, PyTypeObject *tp, PyObject *files) {
             if (k->kind == 'd') {
                 stack.emplace_back(k, child);
             } else {
-                if (k->kind == 'f' && PyList_Append(files, child) < 0) {
-                    Py_DECREF(root);
-                    return nullptr;
+                if (k->kind == 'f') {
+                    files.emplace_back(k->asize, child);
+                    auto &e = by_ext[extension_of(k->name)];
+                    e.first += k->size;
+                    e.second += 1;
                 }
                 delete k;
             }
@@ -509,13 +554,15 @@ static PyObject *Walker_run(PyObject *self, PyObject *) {
         PyErr_Format(PyExc_OSError, "%s: %s", e.first.c_str(), e.second.c_str());
         return nullptr;
     }
-    if (walk->cancelled) return Py_BuildValue("(OOOOO)", Py_None, Py_None, Py_None, Py_None, Py_None);
+    if (walk->cancelled)
+        return Py_BuildValue("(OOOOOO)", Py_None, Py_None, Py_None, Py_None, Py_None, Py_None);
 
     PyObject *files = PyList_New(0);
     PyObject *errors = PyList_New(0);
     PyObject *skipped = PyList_New(0);
     PyObject *links = PySet_New(nullptr);
     PyObject *root = nullptr;
+    PyObject *by_ext = nullptr;
     if (!files || !errors || !skipped || !links) goto fail;
     for (auto &e : walk->errors) {
         PyObject *t = Py_BuildValue("(NN)", decode(e.first), decode(e.second));
@@ -541,12 +588,51 @@ static PyObject *Walker_run(PyObject *self, PyObject *) {
         }
         Py_DECREF(t);
     }
-    root = build_tree(walk, (PyTypeObject *)w->node_type, files);
+    {
+        auto b0 = std::chrono::steady_clock::now();
+        std::vector<std::pair<long long, PyObject *>> fv;
+        ExtStats ext;
+        fv.reserve((size_t)walk->nfiles.load());
+        root = build_tree(walk, (PyTypeObject *)w->node_type, fv, ext);
+        if (root) {
+            // Largest first: lets "large files", "old files" and "top files" stop early.
+            std::stable_sort(fv.begin(), fv.end(),
+                             [](const auto &a, const auto &b) { return a.first > b.first; });
+            Py_DECREF(files);
+            files = PyList_New((Py_ssize_t)fv.size());
+            by_ext = files ? PyDict_New() : nullptr;
+            if (!files || !by_ext) {
+                Py_DECREF(root);
+                root = nullptr;
+            } else {
+                for (size_t i = 0; i < fv.size(); i++)
+                    PyList_SetItem(files, (Py_ssize_t)i, Py_NewRef(fv[i].second));
+                for (auto &kv : ext) {
+                    PyObject *key = decode(kv.first);
+                    PyObject *val = Py_BuildValue("[LL]", kv.second.first, kv.second.second);
+                    if (!key || !val || PyDict_SetItem(by_ext, key, val) < 0) {
+                        Py_XDECREF(key);
+                        Py_XDECREF(val);
+                        Py_DECREF(root);
+                        root = nullptr;
+                        break;
+                    }
+                    Py_DECREF(key);
+                    Py_DECREF(val);
+                }
+            }
+        }
+        walk->t_build = std::chrono::duration<double>(std::chrono::steady_clock::now() - b0).count();
+    }
+    w->timings[0] = walk->t_walk;
+    w->timings[1] = walk->t_aggregate;
+    w->timings[2] = walk->t_build;
     if (!root) goto fail;
     delete w->walk;  // remaining C++ directory nodes
     w->walk = nullptr;
-    return Py_BuildValue("(NNNNN)", root, files, errors, skipped, links);
+    return Py_BuildValue("(NNNNNN)", root, files, errors, skipped, links, by_ext);
 fail:
+    Py_XDECREF(by_ext);
     Py_XDECREF(files);
     Py_XDECREF(errors);
     Py_XDECREF(skipped);
@@ -573,8 +659,16 @@ static PyObject *Walker_cancel(PyObject *self, PyObject *) {
     Py_RETURN_NONE;
 }
 
+static PyObject *Walker_timings(PyObject *self, PyObject *) {
+    WalkerObject *w = (WalkerObject *)self;
+    return Py_BuildValue("{sdsdsd}", "walk", w->timings[0], "aggregate", w->timings[1],
+                         "build", w->timings[2]);
+}
+
 static PyMethodDef Walker_methods[] = {
-    {"run", Walker_run, METH_NOARGS, "Walk the tree; returns (root, files, errors, skipped, links)."},
+    {"timings", Walker_timings, METH_NOARGS, "Seconds spent in walk/aggregate/build."},
+    {"run", Walker_run, METH_NOARGS,
+     "Walk the tree; returns (root, files_by_size_desc, errors, skipped, links, by_ext)."},
     {"progress", Walker_progress, METH_NOARGS, "(files, dirs, bytes, errors, current)"},
     {"cancel", Walker_cancel, METH_NOARGS, "Stop the walk as soon as possible."},
     {nullptr, nullptr, 0, nullptr},

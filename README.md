@@ -51,7 +51,7 @@
 | 🧹 **Cleanup suggestions** | Rules for app caches, Trash, APT/snap caches, crash reports, rotated logs, `node_modules`, `__pycache__`, Rust `target/`, build outputs, old virtualenvs, old downloads, core dumps, duplicates and large files untouched for years. Each is labelled **Safe**, **Review** or **Caution**. |
 | 🔐 **Admin access on demand** | Folders you can't read get a 🔒. One click on **Read with Admin Access…** asks for your password once (polkit) and fills them in. No rescan. |
 | 🗑️ **Delete from the GUI** | Move to Trash (default) or delete permanently. Each item is re-checked on disk before and verified after. Root-owned items get their own confirmation. |
-| ⚡ **Fast** | Multithreaded C++ scanner: ~1.8 million files in about 3.5 s on a warm cache. See [Performance](#performance). |
+| ⚡ **Fast** | Multithreaded C++ scanner: ~1.8 million files scanned and analysed in about 2.5 s on a warm cache. See [Performance](#performance). |
 
 ## Screenshots
 
@@ -83,7 +83,7 @@ Download `starkclean_<version>_amd64.deb` from the
 [latest release](https://github.com/prateekstark/StarkClean/releases/latest), then:
 
 ```bash
-sudo apt install ./starkclean_1.1.0_amd64.deb
+sudo apt install ./starkclean_1.2.0_amd64.deb
 ```
 
 apt installs the dependencies too. StarkClean then appears in the app grid and as the
@@ -145,16 +145,48 @@ Only a read-only `find` runs as root. The StarkClean window always stays a norma
 
 ## Performance
 
+### End to end (home folder, 1.79M files, warm cache)
+
+| Step | v1.1.0 | v1.2.0 |
+|---|---:|---:|
+| Click **Scan** → results on screen | 5.5 s | **2.7 s** |
+| Scan + cleanup suggestions | 4.4 s | **2.5 s** |
+| Find duplicates (files ≥ 10 MiB, 152 groups) | 37 s | **11 – 13 s** |
+| Update after a delete | 0.65 s | **< 0.01 s** |
+| Window freeze when replacing a scan | 1 – 3 s | **none** (freed in background) |
+
+What changed in 1.2.0:
+
+- **Garbage collector:** the C++ backend builds millions of Python objects at once. Python's
+  cycle collector kept walking all of them (0.5 s per sweep, several per scan) and could
+  never free any. StarkClean now pauses the collector during the build and freezes the tree
+  out of later sweeps. Dropped trees are freed by cutting their parent/child links in a
+  background thread, instead of a 1–3 s collector pause.
+- **Work done in C++:** files come back already sorted by size, and the file-type summary
+  is computed during the build. *Large Files*, *Old Items* and *top files* stop at the size
+  threshold instead of scanning every file. Deletes update the summary incrementally.
+- **Walker scheduling:** each thread walks depth-first from its own stack and only shares
+  work when another thread is idle (context switches 45k → 11k per scan).
+- **Cleanup rules:** small files are skipped up front, and system-folder status is inherited
+  instead of re-checked per folder.
+- **Duplicate finder:** files are hashed in parallel threads, and the first pass compares
+  each file's first *and last* 64 KiB, so fewer files need a full read.
+- **GUI:** only the visible tab is rebuilt after a scan or delete; other tabs refresh when
+  opened. List sorting is one Python sort instead of a Python comparator called by GTK.
+
+### Scan backends
+
 StarkClean has three interchangeable scan backends. All three produce identical trees: on a
 static tree (`/usr`, 500k files) the file and folder checksums match exactly.
 
 | Backend | How it walks | Home folder<br><sub>1.79M files, 242k folders</sub> | `/usr`<br><sub>499k files, 55k folders</sub> |
 |---|---|---:|---:|
-| **C++** (default) | `native/walker.cpp`: worker threads with `openat` / `fstatat`, tree built in C, GIL released | **3.2 – 4.1 s** | **1.5 s** |
+| **C++** (default) | `native/walker.cpp`: worker threads with `openat` / `fstatat`, tree built in C, GIL released | **2.3 – 3.2 s** | **0.6 – 1.0 s** |
 | `find` (fallback) | parallel `find` processes, output parsed in Python | 10.1 – 10.8 s | 2.3 s |
 | Pure Python | `os.scandir` walk | 12.1 – 12.3 s | 3.0 s |
 
 <sub>Warm cache, 8-core machine, SSD. Times include building the tree and the file-type summary.
+The Python backends were measured with v1.1.0.
 Peak memory is about 1.3 GB for 1.8M files with the C++ backend, about 1.1 GB with the others.</sub>
 
 The Python versions spend most of their time creating one Python object per file under the

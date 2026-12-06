@@ -47,6 +47,9 @@
   </screenshots>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.2.0" date="2026-12-06">
+      <description><p>Results appear twice as fast, duplicates are found three times faster, and deleting or rescanning no longer freezes the window.</p></description>
+    </release>
     <release version="1.1.0" date="2026-12-06">
       <description><p>New C++ scanner: about 3 times faster on large folders.</p></description>
     </release>

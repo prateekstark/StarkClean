@@ -199,6 +199,7 @@ def add_column(view, title, setup, bind, expand=False, key=None, fixed=None, res
     if fixed:
         col.set_fixed_width(fixed)
     if key is not None:
+        # Makes the header clickable; ListPage does the actual sorting in Python.
         col.set_sorter(Gtk.CustomSorter.new(lambda a, b, *_: _cmp(key(a), key(b)), None))
     view.append_column(col)
     return col

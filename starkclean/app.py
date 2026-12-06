@@ -1,5 +1,6 @@
 """StarkClean GTK4 / libadwaita user interface."""
 
+import gc
 import os
 import stat
 import sys
@@ -102,13 +103,15 @@ class ListPage:
         self.store = Gio.ListStore(item_type=Row)
         self.view = Gtk.ColumnView()
         self.view.add_css_class("data-table")
-        if sortable:
-            self.sorted = Gtk.SortListModel(model=self.store)
-            self.sorted.set_sorter(self.view.get_sorter())
-            self.selection = Gtk.MultiSelection(model=self.sorted)
-        else:
-            self.selection = Gtk.MultiSelection(model=self.store)
+        # Rows are sorted in Python (one C-level list.sort per change) rather than by a
+        # Gtk.SortListModel, which would call a Python comparator ~n·log n times.
+        self.sortable = sortable
+        self.rows = []
+        self.keys = {}  # column -> key function
+        self.selection = Gtk.MultiSelection(model=self.store)
         self.view.set_model(self.selection)
+        if sortable:
+            self.view.get_sorter().connect("changed", lambda *_: self._resort())
         self.view.connect("activate", self._on_activate)
         keys = Gtk.EventControllerKey()
         keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
@@ -159,8 +162,9 @@ class ListPage:
             lbl.set_tooltip_text(row.node.path() + ("\nNot readable without administrator "
                                                     "access (see the banner above)"
                                                     if locked else ""))
-        return add_column(self.view, title, icon_label, bind, expand=True,
-                          key=self._sortable(lambda r: r.node.name.lower()))
+        key = self._sortable(lambda r: r.node.name.lower())
+        return self.track_key(add_column(self.view, title, icon_label, bind, expand=True,
+                                         key=key), key)
 
     def add_text_column(self, title, text, key=None, xalign=0.0, expand=False,
                         ellipsize=Pango.EllipsizeMode.END, numeric=False, dim=False):
@@ -168,14 +172,33 @@ class ListPage:
 
         def bind(lbl, row):
             lbl.set_text("" if row.node is None else text(row))
-        return add_column(self.view, title, label(xalign, ellipsize, css), bind,
-                          expand=expand, key=self._sortable(key) if key else None)
+        key = self._sortable(key) if key else None
+        return self.track_key(add_column(self.view, title, label(xalign, ellipsize, css), bind,
+                                         expand=expand, key=key), key)
 
     def _sortable(self, key):
-        return key if self.view.get_sorter() is not None and hasattr(self, "sorted") else None
+        return key if self.sortable else None
+
+    def track_key(self, col, key):
+        if key is not None and self.sortable:
+            self.keys[col] = key
+        return col
+
+    def _sorted(self, rows):
+        sorter = self.view.get_sorter()
+        col = sorter.get_primary_sort_column() if self.sortable else None
+        key = self.keys.get(col)
+        if key is None:
+            return rows
+        desc = sorter.get_primary_sort_order() == Gtk.SortType.DESCENDING
+        return sorted(rows, key=key, reverse=desc)
+
+    def _resort(self):
+        self.store.splice(0, self.store.get_n_items(), self._sorted(self.rows))
 
     def set_rows(self, rows):
-        self.store.splice(0, self.store.get_n_items(), rows)
+        self.rows = rows
+        self.store.splice(0, self.store.get_n_items(), self._sorted(rows))
 
     def refresh_marks(self):
         marked = self.win.marked
@@ -239,6 +262,7 @@ class Window(Adw.ApplicationWindow):
         self.dup_progress = (0.0, "")
         self.sugg_checks = []
         self.locked = set()       # ids of folders that could not be read
+        self.dirty = set()        # tabs whose contents are stale (rebuilt when shown)
         self.admin_after_scan = False
 
         self._install_actions()
@@ -304,7 +328,7 @@ class Window(Adw.ApplicationWindow):
         act("scan-root-admin", lambda *_: self.start_scan("/", admin=True))
         act("read-protected", lambda *_: self.read_protected())
         act("scan-choose", lambda *_: self.choose_folder())
-        self.rescan_action = act("rescan", lambda *_: self.result and
+        self.rescan_action = act("rescan", lambda *_: self.result and not self.busy and
                                  self.start_scan(self.result.root.name))
         act("empty-trash", lambda *_: self.confirm_empty_trash())
         act("about", lambda *_: self.show_about())
@@ -451,12 +475,20 @@ class Window(Adw.ApplicationWindow):
             if self.result:
                 self.header.set_title_widget(self.switcher)
             return
+        old = self.result
         self.result = res
         self.marked = {}
         self.dup_groups = None
         self.suggs = sugg
         self.cwd = res.root
         self.refresh_all()
+        if old is not None:
+            # Nothing in the UI points at the previous tree any more: free it in the
+            # background, cutting its reference cycles so no long GC pause happens.
+            threading.Thread(target=scanner.dispose, args=(old,), daemon=True).start()
+        # Move the big, long-lived tree out of the GC's view: periodic collections would
+        # otherwise walk millions of nodes. Deleted parts are freed via break_cycles().
+        gc.freeze()
         self.views.set_visible_child_name("overview")
         self.pages.set_visible_child_name("main")
         self.header.set_title_widget(self.switcher)
@@ -545,8 +577,12 @@ class Window(Adw.ApplicationWindow):
                                         "document-open-recent-symbolic")
         self.views.add_titled_with_icon(self._build_cleanup(), "cleanup", "Cleanup",
                                         "user-trash-symbolic")
-        self.views.connect("notify::visible-child", lambda *_: self.refresh_marks())
+        self.views.connect("notify::visible-child", self._on_view_changed)
         return self.views
+
+    def _on_view_changed(self, *_):
+        self._refresh_view(self.views.get_visible_child_name())
+        self.refresh_marks()
 
     # ---- overview
     def _build_overview(self):
@@ -755,8 +791,8 @@ class Window(Adw.ApplicationWindow):
             parent = row.node.parent
             total = parent.size if parent is not None else row.node.size
             bar.set_value(row.node.size / total if total else 0)
-        add_column(p.view, "Usage", lambda: Bar(130, 8), bind_bar, fixed=150,
-                   key=lambda r: r.node.size)
+        p.track_key(add_column(p.view, "Usage", lambda: Bar(130, 8), bind_bar, fixed=150,
+                               key=lambda r: r.node.size), lambda r: r.node.size)
         size_col = p.add_text_column("Size", lambda r: human_size(r.node.size),
                                      key=lambda r: r.node.size, xalign=1, numeric=True)
 
@@ -791,6 +827,7 @@ class Window(Adw.ApplicationWindow):
     def navigate(self, node):
         while node.gone and node.parent is not None:
             node = node.parent
+        self.dirty.discard("explorer")
         self.cwd = node
         self.exp.set_rows([Row(c) for c in node.children])
         if node.children:
@@ -1028,9 +1065,7 @@ class Window(Adw.ApplicationWindow):
             return
         self.dup_groups = groups
         self.suggs = sugg
-        self.refresh_dups()
-        self.refresh_cleanup()
-        self.refresh_overview()
+        self.invalidate("dups", "cleanup", "overview")
         self.toast(f"Found {human_count(len(groups))} duplicate groups, "
                    f"{human_size(sum(g.wasted for g in groups))} wasted")
 
@@ -1463,26 +1498,33 @@ class Window(Adw.ApplicationWindow):
                     else:
                         ok.append(n)
             freed = sum(n.size for n in ok)
-            for n in list(ok) + list(vanished):
+            removed = list(ok) + list(vanished)
+            for n in removed:
                 scanner.remove_node(n)
             if ok or vanished:
-                self.result.compute_summary()
+                self.result.discard(removed)
+                self.result.files = [f for f in self.result.files if not f.gone]
                 groups = duplicates.prune_groups(self.dup_groups) if self.dup_groups else \
                     self.dup_groups
                 sugg = suggestions.build(self.result, groups)
             else:
                 groups, sugg = self.dup_groups, self.suggs
+                removed = []
             GLib.idle_add(self._delete_done, ok, failed, freed,
-                          permanent or not nodes, groups, sugg, bool(vanished))
+                          permanent or not nodes, groups, sugg, bool(vanished), removed)
         threading.Thread(target=work, daemon=True).start()
 
-    def _delete_done(self, ok, failed, freed, permanent, groups, sugg, changed=False):
+    def _delete_done(self, ok, failed, freed, permanent, groups, sugg, changed=False,
+                     removed=()):
         self._set_busy_deleting(False)
         self.marked = {k: v for k, v in self.marked.items() if not v.gone}
         self.dup_groups = groups
         self.suggs = sugg
         if ok or changed:
             self.refresh_all(keep_view=True)
+            # Views have moved off the deleted nodes: free them without a GC pause.
+            for n in removed:
+                scanner.break_cycles(n)
         if ok:
             if permanent:
                 self.toast(f"Deleted {len(ok)} item(s), freed {human_size(freed)}")
@@ -1560,22 +1602,42 @@ class Window(Adw.ApplicationWindow):
         if self.result and not self.busy:
             trash = self.result.find(deleter.TRASH_DIR)
             if trash is not None and trash.children:
-                for c in list(trash.children):
+                removed = list(trash.children)
+                for c in removed:
                     scanner.remove_node(c)
-                self.result.compute_summary()
+                self.result.discard(removed)
                 self.suggs = suggestions.build(self.result, self.dup_groups)
                 self.refresh_all(keep_view=True)
 
     # ------------------------------------------------------------------ misc
+    VIEWS = ("overview", "explorer", "large", "old", "dups", "cleanup")
+
     def refresh_all(self, keep_view=False):
+        """Mark every tab stale; rebuild only the visible one now, the rest when shown."""
         self.update_locked()
-        self.refresh_overview()
-        self.navigate(self.cwd or self.result.root)
-        self.refresh_large()
-        self.refresh_old()
-        self.refresh_dups()
-        self.refresh_cleanup()
+        self.invalidate(*self.VIEWS)
         self.update_mark_bar()
+
+    def invalidate(self, *names):
+        self.dirty.update(names)
+        self._refresh_view(self.views.get_visible_child_name())
+
+    def _refresh_view(self, name):
+        if name not in self.dirty or self.result is None:
+            return
+        self.dirty.discard(name)
+        if name == "overview":
+            self.refresh_overview()
+        elif name == "explorer":
+            self.navigate(self.cwd or self.result.root)
+        elif name == "large":
+            self.refresh_large()
+        elif name == "old":
+            self.refresh_old()
+        elif name == "dups":
+            self.refresh_dups()
+        elif name == "cleanup":
+            self.refresh_cleanup()
 
     def toast(self, text):
         self.toasts.add_toast(Adw.Toast(title=GLib.markup_escape_text(text), timeout=5))
