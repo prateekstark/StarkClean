@@ -37,6 +37,7 @@ CSS = """
 .toolbar-row { padding: 6px 12px; border-bottom: 1px solid var(--border-color); }
 .crumb { padding: 2px 8px; min-height: 26px; }
 .group-header { font-weight: 800; }
+.tree-arrow { min-width: 20px; min-height: 20px; padding: 0; }
 .legend-dot { min-width: 12px; min-height: 12px; border-radius: 6px; }
 flowboxchild { padding: 0; background: none; }
 .hero-title { font-size: 22pt; font-weight: 800; }
@@ -63,6 +64,10 @@ def reveal(path):
     except GLib.Error:
         target = path if os.path.isdir(path) else os.path.dirname(path)
         Gio.AppInfo.launch_default_for_uri(Gio.File.new_for_path(target).get_uri(), None)
+
+
+def plural(n, noun):
+    return f"{human_count(n)} {noun}{'' if n == 1 else 's'}"
 
 
 def loc(row):
@@ -129,6 +134,59 @@ class ListPage:
         self.on_activate = None
         self.on_backspace = None
         self.checks = []  # live checkbox widgets (GTK recycles them across rows)
+        self.open = set()     # ids of expanded folders (tree pages)
+        self.arrows = []      # live expander buttons (GTK recycles them across rows)
+        self.tree = False     # set by pages whose folder rows expand in place
+
+    # ---- tree rows: a folder row expands to its contents, indented below it
+    def expandable(self, row):
+        return (self.tree and row is not None and row.tree and row.node is not None
+                and row.node.kind == "d" and not row.node.gone)
+
+    def child_rows(self, row, limit=5000):
+        """Rows for a folder's contents, largest first, plus open subfolders' contents."""
+        kids = sorted((c for c in row.node.children or () if not c.gone),
+                      key=lambda c: c.asize, reverse=True)[:limit]
+        out = []
+        for c in kids:
+            r = Row(c, group=row.group, depth=row.depth + 1, tree=True)
+            out.append(r)
+            if id(c) in self.open and c.kind == "d":
+                out.extend(self.child_rows(r, limit))
+        return out
+
+    def toggle(self, row, expand=None):
+        if not self.expandable(row):
+            return
+        key = id(row.node)
+        want = key not in self.open if expand is None else expand
+        if want == (key in self.open):
+            return
+        i = next((i for i, r in enumerate(self.rows) if r is row), None)
+        if i is None:
+            return
+        j = i + 1
+        while j < len(self.rows) and self.rows[j].depth > row.depth:
+            j += 1
+        if want:
+            self.open.add(key)
+            kids = self.child_rows(row)
+        else:
+            self.open.discard(key)
+            kids = []
+        self.rows[i + 1:j] = kids
+        self.store.splice(i + 1, j - i - 1, kids)
+        # GTK does not rebind an unchanged row: flip its arrow directly.
+        for a in self.arrows:
+            if a.row is row:
+                a.set_icon_name("pan-down-symbolic" if want else "pan-end-symbolic")
+        self.selection.select_item(i, True)
+
+    def _selected_row(self):
+        bits = self.selection.get_selection()
+        if bits.get_size() != 1:
+            return None
+        return self.selection.get_model().get_item(bits.get_nth(0))
 
     def add_mark_column(self):
         def setup():
@@ -147,11 +205,33 @@ class ListPage:
         add_column(self.view, "", setup, bind, fixed=44, resizable=False)
 
     def add_name_column(self, title="Name"):
+        def setup():
+            box = icon_label()
+            arrow = Gtk.Button(icon_name="pan-end-symbolic", has_frame=False,
+                               valign=Gtk.Align.CENTER, visible=self.tree,
+                               tooltip_text="Show contents")
+            arrow.add_css_class("tree-arrow")
+            arrow.row = None
+            arrow.connect("clicked", lambda b: self.toggle(b.row))
+            self.arrows.append(arrow)
+            box.prepend(arrow)
+            return box
+
         def bind(box, row):
-            img, lbl = box.get_first_child(), box.get_last_child()
+            arrow = box.get_first_child()
+            img, lbl = arrow.get_next_sibling(), box.get_last_child()
+            arrow.row = row
+            box.set_margin_start(18 * row.depth)
+            can = self.expandable(row)
+            arrow.set_opacity(1 if can else 0)
+            arrow.set_sensitive(can)
+            if can:
+                arrow.set_icon_name("pan-down-symbolic" if id(row.node) in self.open
+                                    else "pan-end-symbolic")
             if row.header is not None:
-                img.set_from_icon_name("edit-copy-symbolic")
+                img.set_from_icon_name(getattr(row, "icon", "edit-copy-symbolic"))
                 lbl.set_text(row.header)
+                lbl.set_tooltip_text(None)
                 lbl.add_css_class("group-header")
                 return
             lbl.remove_css_class("group-header")
@@ -163,7 +243,7 @@ class ListPage:
                                                     "access (see the banner above)"
                                                     if locked else ""))
         key = self._sortable(lambda r: r.node.name.lower())
-        return self.track_key(add_column(self.view, title, icon_label, bind, expand=True,
+        return self.track_key(add_column(self.view, title, setup, bind, expand=True,
                                          key=key), key)
 
     def add_text_column(self, title, text, key=None, xalign=0.0, expand=False,
@@ -222,6 +302,9 @@ class ListPage:
         row = self.selection.get_model().get_item(pos)
         if row is None or row.node is None:
             return
+        if self.expandable(row):
+            self.toggle(row)
+            return
         if self.on_activate:
             self.on_activate(row.node)
         else:
@@ -239,6 +322,11 @@ class ListPage:
         elif keyval in (Gdk.KEY_Delete, Gdk.KEY_KP_Delete):
             self.win.request_delete(bool(state & Gdk.ModifierType.SHIFT_MASK))
             return True
+        elif keyval in (Gdk.KEY_Right, Gdk.KEY_Left) and self.tree:
+            row = self._selected_row()
+            if self.expandable(row):
+                self.toggle(row, keyval == Gdk.KEY_Right)
+                return True
         elif keyval == Gdk.KEY_BackSpace and self.on_backspace:
             self.on_backspace()
             return True
@@ -252,6 +340,7 @@ class Window(Adw.ApplicationWindow):
         self.result = None
         self.marked = {}
         self.dup_groups = None
+        self.dir_groups = []
         self.suggs = []
         self.cwd = None
         self.busy = False
@@ -479,6 +568,7 @@ class Window(Adw.ApplicationWindow):
         self.result = res
         self.marked = {}
         self.dup_groups = None
+        self.dir_groups = []
         self.suggs = sugg
         self.cwd = res.root
         self.refresh_all()
@@ -671,7 +761,7 @@ class Window(Adw.ApplicationWindow):
         clear_box(self.ov_stats)
         safe = sum(s.size for s in self.suggs if s.risk == suggestions.SAFE)
         allr = sum(s.size for s in self.suggs if s.deletable)
-        dup = (human_size(sum(g.wasted for g in self.dup_groups))
+        dup = (human_size(duplicates.reclaimable(self.dup_groups, self.dir_groups))
                if self.dup_groups is not None else "Not checked")
         for value, cap, tgt in (
                 (human_size(root.size), "Total disk usage", "explorer"),
@@ -963,6 +1053,7 @@ class Window(Adw.ApplicationWindow):
     # ---- duplicates
     def _build_dups(self):
         p = ListPage(self, sortable=False)
+        p.tree = True
         self.dups = p
         tb = p.toolbar
         tb.append(Gtk.Label(label="Larger than"))
@@ -994,12 +1085,14 @@ class Window(Adw.ApplicationWindow):
         tb.append(self.dup_auto)
 
         empty = Adw.StatusPage(icon_name="edit-copy-symbolic", title="Find Exact Duplicates",
-                               description="Files are grouped by size, then compared by "
-                                           "content (BLAKE2 hash). Only byte-identical files "
-                                           "are reported; hard links are ignored.")
+                               description="Finds identical files and identical folders. "
+                                           "Files are grouped by size, then compared by "
+                                           "content (BLAKE2 hash); hard links are ignored. "
+                                           "Expand a folder to see the duplicates inside.")
         p.content.add_named(empty, "empty")
         none = Adw.StatusPage(icon_name="emblem-ok-symbolic", title="No Duplicates Found",
-                              description="No identical files above the size limit.")
+                              description="No identical files or folders above the size "
+                                          "limit.")
         p.content.add_named(none, "none")
         p.content.set_visible_child_name("empty")
 
@@ -1009,12 +1102,15 @@ class Window(Adw.ApplicationWindow):
             else:
                 lbl.set_text(human_size(row.node.asize))
 
+        def modified(r):
+            return human_date(r.node.newest if r.node.kind == "d" else r.node.mtime)
+
         p.add_mark_column()
         p.add_name_column("Name")
         p.add_text_column("Location", loc, expand=True, ellipsize=Pango.EllipsizeMode.START,
                           dim=True)
         add_column(p.view, "Size", label(1.0, Pango.EllipsizeMode.NONE, ["numeric"]), bind_size)
-        p.add_text_column("Modified", lambda r: human_date(r.node.mtime), numeric=True)
+        p.add_text_column("Modified", modified, numeric=True)
         return p.widget
 
     def find_dups(self):
@@ -1030,6 +1126,7 @@ class Window(Adw.ApplicationWindow):
         self.dup_progress = (0.0, "Grouping files by size…")
         files, minsize, cancel = self.result.files, int(self.dup_min.get_value() * MiB), \
             self.dup_cancel
+        root, locked = self.result.root, set(self.locked)
 
         def progress(frac, path):
             self.dup_progress = (frac, path)
@@ -1037,8 +1134,12 @@ class Window(Adw.ApplicationWindow):
         def work():
             try:
                 groups = duplicates.find_duplicates(files, minsize, progress, cancel)
+                self.dup_progress = (0.0, "Looking for identical folders…")
+                dirs = duplicates.find_duplicate_dirs(root, minsize,
+                                                      duplicates.digests_of(groups),
+                                                      locked, progress, cancel)
                 sugg = suggestions.build(self.result, groups)
-                GLib.idle_add(self._dups_done, groups, sugg, None)
+                GLib.idle_add(self._dups_done, (groups, dirs), sugg, None)
             except ScanCancelled:
                 GLib.idle_add(self._dups_done, None, None, "Duplicate search stopped.")
             except Exception as e:  # noqa: BLE001
@@ -1063,11 +1164,17 @@ class Window(Adw.ApplicationWindow):
         if err:
             self.toast(err)
             return
+        groups, dirs = groups
         self.dup_groups = groups
+        self.dir_groups = dirs
+        self.dups.open.clear()
         self.suggs = sugg
         self.invalidate("dups", "cleanup", "overview")
-        self.toast(f"Found {human_count(len(groups))} duplicate groups, "
-                   f"{human_size(sum(g.wasted for g in groups))} wasted")
+        found = plural(len(groups), "duplicate file group")
+        if dirs:
+            found = f"{plural(len(dirs), 'identical folder set')} and {found}"
+        self.toast(f"Found {found}, "
+                   f"{human_size(duplicates.reclaimable(groups, dirs))} wasted")
 
     def refresh_dups(self):
         p = self.dups
@@ -1078,30 +1185,45 @@ class Window(Adw.ApplicationWindow):
             self.dup_auto.set_sensitive(False)
             return
         self.dup_groups = duplicates.prune_groups(self.dup_groups)
+        self.dir_groups = duplicates.prune_dir_groups(self.dir_groups)
+        # Identical folders first come as one entry each; file groups whose copies all sit
+        # inside them are shown there, when a folder is expanded.
+        files = duplicates.uncovered_groups(self.dup_groups, self.dir_groups)
+        items = sorted(self.dir_groups + files, key=lambda g: g.wasted, reverse=True)[:3000]
         rows = []
-        for g in self.dup_groups[:3000]:
-            rows.append(Row(header=f"{len(g.files)} identical copies  ·  "
-                                   f"{human_size(g.size)} each", group=g))
-            rows.extend(Row(f, group=g) for f in g.files)
+        for g in items:
+            if isinstance(g, duplicates.DirGroup):
+                h = Row(header=f"{len(g.dirs)} identical folders  ·  {human_size(g.size)} "
+                               f"each  ·  {human_count(g.files)} files", group=g)
+                h.icon = "folder-symbolic"
+                rows.append(h)
+                for d in g.dirs:
+                    r = Row(d, group=g, tree=True)
+                    rows.append(r)
+                    if id(d) in p.open:
+                        rows.extend(p.child_rows(r))
+            else:
+                rows.append(Row(header=f"{len(g.files)} identical copies  ·  "
+                                       f"{human_size(g.size)} each", group=g))
+                rows.extend(Row(f, group=g) for f in g.files)
         p.set_rows(rows)
         p.content.set_visible_child_name("list" if rows else "none")
-        wasted = sum(g.wasted for g in self.dup_groups)
-        self.dup_info.set_text(f"{human_count(len(self.dup_groups))} groups  ·  "
-                               f"{human_size(wasted)} wasted")
+        wasted = duplicates.reclaimable(self.dup_groups, self.dir_groups)
+        parts = [plural(len(files), "file group")]
+        if self.dir_groups:
+            parts.insert(0, plural(len(self.dir_groups), "folder set"))
+        self.dup_info.set_text("  ·  ".join(parts) + f"  ·  {human_size(wasted)} wasted")
         self.dup_auto.set_sensitive(bool(rows))
 
     def auto_mark_dups(self, keep):
-        if not self.dup_groups:
+        if not self.dup_groups and not self.dir_groups:
             return
-        for g in self.dup_groups:
-            if keep == "oldest":
-                keeper = min(g.files, key=lambda f: f.mtime)
-            elif keep == "newest":
-                keeper = max(g.files, key=lambda f: f.mtime)
-            else:
-                keeper = min(g.files, key=lambda f: (len(f.path()), f.path()))
-            for f in g.files:
-                self.set_marked(f, f is not keeper, update=False)
+        marks = {id(n) for n in duplicates.plan_marks(self.dup_groups or [], self.dir_groups,
+                                                      keep)}
+        nodes = [d for g in self.dir_groups for d in g.dirs]
+        nodes += [f for g in self.dup_groups or [] for f in g.files]
+        for n in nodes:
+            self.set_marked(n, id(n) in marks, update=False)
         self.marks_changed()
 
     # ---- cleanup suggestions

@@ -46,7 +46,7 @@
 | 🗂️ **ncdu-style explorer** | Browse any folder sorted by disk usage, with usage bars, %, item counts and last change. Breadcrumbs, Backspace to go up. |
 | 📊 **Overview** | Total usage, filesystem fill level, donut chart of the largest items, breakdown by file type, top 10 largest files. |
 | 📏 **Large files** | Every file above a size threshold, sortable by any column, with a filter box. |
-| 🧬 **Exact duplicates** | Size → partial hash → full BLAKE2 hash. Only byte-identical files; hard links are ignored. **Auto-Mark** keeps the oldest, newest or shortest-path copy. |
+| 🧬 **Exact duplicates** | Identical **folders** and files. Size → head+tail hash → full BLAKE2 hash; only byte-identical content, hard links ignored. Expand a duplicate folder to browse the files inside it. **Auto-Mark** keeps the oldest, newest or shortest-path copy, marking whole folder copies where it can. |
 | 🕰️ **Old items** | Files, or whole folders, not modified in *N* days. |
 | 🧹 **Cleanup suggestions** | Rules for app caches, Trash, APT/snap caches, crash reports, rotated logs, `node_modules`, `__pycache__`, Rust `target/`, build outputs, old virtualenvs, old downloads, core dumps, duplicates and large files untouched for years. Each is labelled **Safe**, **Review** or **Caution**. |
 | 🔐 **Admin access on demand** | Folders you can't read get a 🔒. One click on **Read with Admin Access…** asks for your password once (polkit) and fills them in. No rescan. |
@@ -62,7 +62,7 @@
   </tr>
   <tr>
     <td><img src="docs/screenshots/large-files.png" alt="Large files view"><br><sub><b>Large Files:</b> everything above a size threshold, sortable and filterable.</sub></td>
-    <td><img src="docs/screenshots/duplicates.png" alt="Duplicates view"><br><sub><b>Duplicates:</b> byte-identical groups; Auto-Mark ticked every copy but the oldest.</sub></td>
+    <td><img src="docs/screenshots/duplicates.png" alt="Duplicates view"><br><sub><b>Duplicates:</b> identical folders and files; expand a folder to see inside. Auto-Mark ticked every copy but the oldest.</sub></td>
   </tr>
   <tr>
     <td><img src="docs/screenshots/old-items.png" alt="Old items view"><br><sub><b>Old Items:</b> files or folders untouched for N days.</sub></td>
@@ -83,7 +83,7 @@ Download `starkclean_<version>_amd64.deb` from the
 [latest release](https://github.com/prateekstark/StarkClean/releases/latest), then:
 
 ```bash
-sudo apt install ./starkclean_1.2.0_amd64.deb
+sudo apt install ./starkclean_1.3.0_amd64.deb
 ```
 
 apt installs the dependencies too. StarkClean then appears in the app grid and as the
@@ -130,6 +130,7 @@ starkclean ~/Projects   # scan a folder right away
 | <kbd>Delete</kbd> | Move marked items to Trash |
 | <kbd>Shift</kbd>+<kbd>Delete</kbd> | Delete marked items permanently |
 | <kbd>Backspace</kbd> | Parent folder (Explorer) |
+| <kbd>→</kbd> / <kbd>←</kbd> | Expand / collapse a duplicate folder (Duplicates) |
 | Double-click / <kbd>Enter</kbd> | Open folder, or show the file in Files |
 
 ### Scanning the whole system
@@ -169,8 +170,9 @@ What changed in 1.2.0:
   work when another thread is idle (context switches 45k → 11k per scan).
 - **Cleanup rules:** small files are skipped up front, and system-folder status is inherited
   instead of re-checked per folder.
-- **Duplicate finder:** files are hashed in parallel threads, and the first pass compares
-  each file's first *and last* 64 KiB, so fewer files need a full read.
+- **Duplicate finder:** files are hashed by C++ threads (`native/hasher.cpp`, BLAKE2b, GIL
+  released), and the first pass compares each file's first *and last* 64 KiB, so fewer
+  files need a full read. Python threads with `hashlib` are the fallback.
 - **GUI:** only the visible tab is rebuilt after a scan or delete; other tabs refresh when
   opened. List sorting is one Python sort instead of a Python comparator called by GTK.
 
@@ -224,8 +226,12 @@ flowchart LR
 - **Speed:** a C++ thread pool walks the tree with `openat`/`fstatat`, without holding the
   GIL, then builds the tree directly as C structs. Without the compiled module, StarkClean
   uses parallel `find` processes, or a pure-Python walker if `find` is missing.
-- **Duplicates:** files are grouped by size, then by a hash of the first 64 KiB, then by a full
-  BLAKE2 hash, so most files are never read in full.
+- **Duplicates:** files are grouped by size, then by a hash of their first and last 64 KiB,
+  then by a full BLAKE2 hash, so most files are never read in full.
+- **Duplicate folders:** a signature of names and sizes, computed from the scan without
+  reading anything, picks candidate folders. Every file inside them is then hashed
+  (head+tail first, in full only where folders still match). Only the outermost copies are
+  listed: if `A` and `B` match, `A/x` and `B/x` show inside them, not again.
 
 ## Safety
 
@@ -254,14 +260,14 @@ flowchart TD
 ```text
 starkclean/
 ├── scanner.py      # backends, mounts, admin graft, large/old queries, in-place node removal
-├── duplicates.py   # size → partial hash → full BLAKE2 hash
+├── duplicates.py   # identical files and folders: size → partial hash → full BLAKE2
 ├── suggestions.py  # cleanup rules (safe / review / caution)
 ├── deleter.py      # trash / permanent / pkexec delete, protected paths
 ├── widgets.py      # donut chart, usage bars, ColumnView helpers
 └── app.py          # GTK4 / libadwaita UI
 tests/test_core.py  # backend tests (no GUI needed)
 data/               # .desktop file, app icon, AppStream metainfo
-native/             # walker.cpp (C++ scanner), build.sh
+native/             # walker.cpp (C++ scanner), hasher.cpp (BLAKE2b file hashing), build.sh
 packaging/          # build-deb.sh
 ```
 

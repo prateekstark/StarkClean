@@ -163,11 +163,13 @@ class Row(GObject.Object):
     """Generic list item wrapping a scanner Node (or a group header)."""
     __gtype_name__ = "StarkCleanRow"
 
-    def __init__(self, node=None, header=None, group=None):
+    def __init__(self, node=None, header=None, group=None, depth=0, tree=False):
         super().__init__()
         self.node = node
         self.header = header
         self.group = group
+        self.depth = depth  # indent level in tree pages
+        self.tree = tree    # folder rows can be expanded in place
 
 
 class MarkCheck(Gtk.CheckButton):

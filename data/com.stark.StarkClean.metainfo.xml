@@ -47,6 +47,9 @@
   </screenshots>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.3.0" date="2026-12-06">
+      <description><p>Finds identical folders, not only files, and shows them as a tree you can expand. Duplicate hashing now runs in C++.</p></description>
+    </release>
     <release version="1.2.0" date="2026-12-06">
       <description><p>Results appear twice as fast, duplicates are found three times faster, and deleting or rescanning no longer freezes the window.</p></description>
     </release>

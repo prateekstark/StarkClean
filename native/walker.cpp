@@ -12,6 +12,7 @@
 //                    by_ext maps extension -> [disk bytes, count].
 //     .progress() -> (files, dirs, bytes, errors, current_path)
 //     .cancel()
+//   Hasher(...)               threaded BLAKE2b file hashing, see hasher.cpp
 
 #define PY_SSIZE_T_CLEAN
 #define Py_LIMITED_API 0x030C0000
@@ -688,6 +689,8 @@ static PyType_Spec Walker_spec = {
 
 // ----------------------------------------------------------------------------- module
 
+int add_hasher(PyObject *m);  // hasher.cpp
+
 static int native_exec(PyObject *m) {
     KIND_D = PyUnicode_InternFromString("d");
     KIND_F = PyUnicode_InternFromString("f");
@@ -706,7 +709,7 @@ static int native_exec(PyObject *m) {
         return -1;
     }
     Py_DECREF(walker);
-    return 0;
+    return add_hasher(m);
 }
 
 static PyModuleDef_Slot native_slots[] = {
@@ -715,7 +718,7 @@ static PyModuleDef_Slot native_slots[] = {
 };
 
 static PyModuleDef native_module = {
-    PyModuleDef_HEAD_INIT, "_native", "StarkClean native scanner (C++).", 0,
+    PyModuleDef_HEAD_INIT, "_native", "StarkClean native scanner and file hasher (C++).", 0,
     nullptr, native_slots, nullptr, nullptr, nullptr,
 };
 

@@ -76,6 +76,44 @@ class CoreTests(unittest.TestCase):
         self.assertIn("two.bin", names)
         self.assertEqual(groups[0].wasted, 2 << 20)
 
+    def test_duplicate_folders(self):
+        t = os.path.join(self.d, "photos")
+        for top in ("orig", "backup", "other"):
+            write(t, f"{top}/2024/a.jpg", 1 << 20, b"1")
+            write(t, f"{top}/2024/tiny.txt", 5, b"s")             # below min_size: still hashed
+            write(t, f"{top}/2024/sub/b.jpg", 1 << 20, b"2")
+            write(t, f"{top}/empty.log", 0)
+            os.symlink("target", os.path.join(t, top, "ln"))
+        # "other" differs only in the content of one small file, same sizes and names.
+        write(t, "other/2024/tiny.txt", 5, b"q")
+        write(t, "loose/2024/a.jpg", 1 << 20, b"1")                # same file, not same folder
+        r = scanner.scan(self.d)
+        files = duplicates.find_duplicates(r.files, 1 << 20)
+        dirs = duplicates.find_duplicate_dirs(r.root, 1 << 20, duplicates.digests_of(files))
+        self.assertEqual(len(dirs), 2)
+        tops = sorted(sorted(os.path.relpath(d.path(), t) for d in g.dirs) for g in dirs)
+        # orig == backup as a whole; their 2024/sub folders also match other/2024/sub.
+        self.assertEqual(tops, [["backup", "orig"],
+                                ["backup/2024/sub", "orig/2024/sub", "other/2024/sub"]])
+        whole = next(g for g in dirs if len(g.dirs) == 2)
+        self.assertEqual(whole.wasted, whole.dirs[0].size)
+        # b.jpg copies all sit in duplicate folders: shown there, not as a file group.
+        # a.jpg also has a copy in "loose", so its group stays.
+        left = {g.files[0].name for g in duplicates.uncovered_groups(files, dirs)}
+        self.assertIn("a.jpg", left)
+        self.assertNotIn("b.jpg", left)
+        # Auto-mark: one folder copy plus loose file copies, never nested, nothing kept twice.
+        marks = duplicates.plan_marks(files, dirs)
+        rel = sorted(os.path.relpath(n.path(), self.d) for n in marks)
+        self.assertEqual(len([p for p in rel if p.endswith(("backup", "orig"))]), 1)
+        self.assertFalse(any(p.endswith("/sub") and p.startswith(("photos/orig", "photos/backup"))
+                             for p in rel))
+        self.assertEqual(duplicates.reclaimable(files, dirs), sum(n.size for n in marks))
+        # Deleting a file inside one copy invalidates that copy.
+        node = r.find(os.path.join(t, "backup/2024/a.jpg"))
+        scanner.remove_node(node)
+        self.assertEqual([len(g.dirs) for g in duplicates.prune_dir_groups(dirs)], [3])
+
     def test_old_items(self):
         r = scanner.scan(self.d)
         files = scanner.old_items(r, 365, 1)
