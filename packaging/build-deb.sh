@@ -1,24 +1,29 @@
 #!/usr/bin/env bash
-# Build dist/starkclean_<version>_all.deb with dpkg-deb (no debhelper needed).
+# Build dist/starkclean_<version>_<arch>.deb with dpkg-deb (no debhelper needed).
 #   packaging/build-deb.sh
-# Install the result with:  sudo apt install ./dist/starkclean_<version>_all.deb
+# Needs g++ and python3-dev to compile the C++ scanner.
+# Install the result with:  sudo apt install ./dist/starkclean_<version>_<arch>.deb
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VERSION="$(python3 -c "import sys; sys.path.insert(0, '$ROOT'); import starkclean; print(starkclean.__version__)")"
 APP_ID=com.stark.StarkClean
 PKG=starkclean
+ARCH="$(dpkg --print-architecture)"
 OUT="$ROOT/dist"
+"$ROOT/native/build.sh" >/dev/null
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
-D="$STAGE/${PKG}_${VERSION}_all"
+D="$STAGE/${PKG}_${VERSION}_${ARCH}"
 install -d "$D/DEBIAN" "$D/usr/bin" "$D/usr/share/$PKG" "$D/usr/share/applications" \
     "$D/usr/share/icons/hicolor/scalable/apps" "$D/usr/share/metainfo" "$D/usr/share/doc/$PKG"
 
 # Application code (no bytecode: Python compiles it on first run).
 cp -r "$ROOT/starkclean" "$D/usr/share/$PKG/"
 find "$D/usr/share/$PKG" -name __pycache__ -prune -exec rm -rf {} +
+find "$D/usr/share/$PKG" -name "*.so" ! -name "_native.abi3.so" -delete
+strip --strip-unneeded "$D/usr/share/$PKG/starkclean/_native.abi3.so"
 find "$D/usr/share/$PKG" -type f -exec chmod 0644 {} +
 
 cat > "$D/usr/bin/$PKG" <<'EOF'
@@ -53,10 +58,10 @@ SIZE_KB="$(du -sk --exclude=DEBIAN "$D" | cut -f1)"
 cat > "$D/DEBIAN/control" <<EOF
 Package: $PKG
 Version: $VERSION
-Architecture: all
+Architecture: $ARCH
 Maintainer: prateekstark <prateekstark@users.noreply.github.com>
 Installed-Size: $SIZE_KB
-Depends: python3 (>= 3.12), python3-gi, python3-gi-cairo, gir1.2-gtk-4.0, gir1.2-adw-1 (>= 1.6), findutils
+Depends: python3 (>= 3.12), python3-gi, python3-gi-cairo, gir1.2-gtk-4.0, gir1.2-adw-1 (>= 1.6), libc6 (>= 2.33), libstdc++6 (>= 12), libgcc-s1, findutils
 Recommends: pkexec, libglib2.0-bin
 Section: utils
 Priority: optional
@@ -96,5 +101,5 @@ find "$D" -type d -exec chmod 0755 {} +
 find "$D/usr/share" -type f -exec chmod 0644 {} +
 
 mkdir -p "$OUT"
-dpkg-deb --root-owner-group -Zxz --build "$D" "$OUT/${PKG}_${VERSION}_all.deb" >/dev/null
-echo "$OUT/${PKG}_${VERSION}_all.deb"
+dpkg-deb --root-owner-group -Zxz --build "$D" "$OUT/${PKG}_${VERSION}_${ARCH}.deb" >/dev/null
+echo "$OUT/${PKG}_${VERSION}_${ARCH}.deb"

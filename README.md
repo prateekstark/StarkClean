@@ -14,6 +14,7 @@
   <img alt="GTK" src="https://img.shields.io/badge/GTK-4-4A86CF?logo=gtk&logoColor=white">
   <img alt="libadwaita" src="https://img.shields.io/badge/libadwaita-%E2%89%A51.6-3584e4">
   <img alt="Python" src="https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white">
+  <img alt="C++" src="https://img.shields.io/badge/scanner-C%2B%2B17-00599C?logo=cplusplus&logoColor=white">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-green">
 </p>
 
@@ -32,6 +33,7 @@
 - [Screenshots](#screenshots)
 - [Install](#install)
 - [Usage](#usage)
+- [Performance](#performance)
 - [How it works](#how-it-works)
 - [Safety](#safety)
 - [Development](#development)
@@ -49,7 +51,7 @@
 | 🧹 **Cleanup suggestions** | Rules for app caches, Trash, APT/snap caches, crash reports, rotated logs, `node_modules`, `__pycache__`, Rust `target/`, build outputs, old virtualenvs, old downloads, core dumps, duplicates and large files untouched for years. Each is labelled **Safe**, **Review** or **Caution**. |
 | 🔐 **Admin access on demand** | Folders you can't read get a 🔒. One click on **Read with Admin Access…** asks for your password once (polkit) and fills them in. No rescan. |
 | 🗑️ **Delete from the GUI** | Move to Trash (default) or delete permanently. Each item is re-checked on disk before and verified after. Root-owned items get their own confirmation. |
-| ⚡ **Fast** | Parallel `find` workers: ~1.8 million files in about 20 s on a warm cache. |
+| ⚡ **Fast** | Multithreaded C++ scanner: ~1.8 million files in about 3.5 s on a warm cache. See [Performance](#performance). |
 
 ## Screenshots
 
@@ -77,11 +79,11 @@
 
 ### Option 1: `.deb` package (recommended)
 
-Download `starkclean_<version>_all.deb` from the
+Download `starkclean_<version>_amd64.deb` from the
 [latest release](https://github.com/prateekstark/StarkClean/releases/latest), then:
 
 ```bash
-sudo apt install ./starkclean_1.0.0_all.deb
+sudo apt install ./starkclean_1.1.0_amd64.deb
 ```
 
 apt installs the dependencies too. StarkClean then appears in the app grid and as the
@@ -91,6 +93,7 @@ apt installs the dependencies too. StarkClean then appears in the app grid and a
 
 ```bash
 sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1
+sudo apt install g++ python3-dev   # optional: lets install.sh build the fast C++ scanner
 git clone https://github.com/prateekstark/StarkClean.git
 cd StarkClean
 ./install.sh            # app in ~/.local/share/starkclean, command in ~/.local/bin
@@ -101,7 +104,7 @@ cd StarkClean
 ### Building the `.deb` yourself
 
 ```bash
-packaging/build-deb.sh  # writes dist/starkclean_<version>_all.deb (needs only dpkg-deb)
+packaging/build-deb.sh  # writes dist/starkclean_<version>_<arch>.deb (needs g++ and python3-dev)
 ```
 
 ## Usage
@@ -140,15 +143,39 @@ everything else, marks those folders with 🔒 and shows a banner:
 
 Only a read-only `find` runs as root. The StarkClean window always stays a normal user app.
 
+## Performance
+
+StarkClean has three interchangeable scan backends. All three produce identical trees: on a
+static tree (`/usr`, 500k files) the file and folder checksums match exactly.
+
+| Backend | How it walks | Home folder<br><sub>1.79M files, 242k folders</sub> | `/usr`<br><sub>499k files, 55k folders</sub> |
+|---|---|---:|---:|
+| **C++** (default) | `native/walker.cpp`: worker threads with `openat` / `fstatat`, tree built in C, GIL released | **3.2 – 4.1 s** | **1.5 s** |
+| `find` (fallback) | parallel `find` processes, output parsed in Python | 10.1 – 10.8 s | 2.3 s |
+| Pure Python | `os.scandir` walk | 12.1 – 12.3 s | 3.0 s |
+
+<sub>Warm cache, 8-core machine, SSD. Times include building the tree and the file-type summary.
+Peak memory is about 1.3 GB for 1.8M files with the C++ backend, about 1.1 GB with the others.</sub>
+
+The Python versions spend most of their time creating one Python object per file under the
+GIL, so extra threads barely help. The C++ walker does all filesystem calls and tree building
+in native threads, and creates the final nodes directly as C structs (`NodeBase`), so the rest
+of the app uses them like normal Python objects.
+
+The app uses the C++ backend when `starkclean/_native.abi3.so` is built, and falls back to
+`find` (or pure Python) otherwise. The module uses CPython's stable ABI, so one build works on
+Python 3.12 and newer. Force a backend for comparison with `STARKCLEAN_NATIVE=0`, or
+`scanner.scan(path, backend="native" | "find" | "python")`.
+
 ## How it works
 
 ```mermaid
 flowchart LR
-    A[Scan root] --> B["List top 2 levels<br/>(Python, os.scandir)"]
-    B --> C1["find subtree 1"]
-    B --> C2["find subtree 2"]
-    B --> C3["find subtree N"]
-    C1 & C2 & C3 --> D["Parse output<br/>build in-memory tree"]
+    A[Scan root] --> B["Work queue<br/>(C++)"]
+    B --> C1["thread 1<br/>openat + fstatat"]
+    B --> C2["thread 2<br/>openat + fstatat"]
+    B --> C3["thread N<br/>openat + fstatat"]
+    C1 & C2 & C3 --> D["Build tree of<br/>C-backed nodes"]
     D --> E["Aggregate sizes<br/>post-order"]
     E --> F{"Unreadable<br/>folders?"}
     F -- "no" --> G[Views]
@@ -162,9 +189,9 @@ flowchart LR
 - **Skipped filesystems:** virtual, RAM, network and image filesystems are not entered
   (`/proc`, `/sys`, `/dev`, `/run`, tmpfs, squashfs snaps, overlay, NFS/CIFS, FUSE).
   **Stay on One Filesystem** in the main menu also skips other disks, like `ncdu -x`.
-- **Speed:** the top two levels are listed in Python, then each subtree is walked by its own
-  `find` process in parallel (no GIL, parallel disk I/O). If `find` is missing,
-  StarkClean falls back to a pure-Python walker.
+- **Speed:** a C++ thread pool walks the tree with `openat`/`fstatat`, without holding the
+  GIL, then builds the tree directly as C structs. Without the compiled module, StarkClean
+  uses parallel `find` processes, or a pure-Python walker if `find` is missing.
 - **Duplicates:** files are grouped by size, then by a hash of the first 64 KiB, then by a full
   BLAKE2 hash, so most files are never read in full.
 
@@ -194,7 +221,7 @@ flowchart TD
 
 ```text
 starkclean/
-├── scanner.py      # tree scan, mounts, admin graft, large/old queries, in-place node removal
+├── scanner.py      # backends, mounts, admin graft, large/old queries, in-place node removal
 ├── duplicates.py   # size → partial hash → full BLAKE2 hash
 ├── suggestions.py  # cleanup rules (safe / review / caution)
 ├── deleter.py      # trash / permanent / pkexec delete, protected paths
@@ -202,11 +229,14 @@ starkclean/
 └── app.py          # GTK4 / libadwaita UI
 tests/test_core.py  # backend tests (no GUI needed)
 data/               # .desktop file, app icon, AppStream metainfo
+native/             # walker.cpp (C++ scanner), build.sh
 packaging/          # build-deb.sh
 ```
 
 ```bash
-python3 -m unittest -v tests/test_core.py
+native/build.sh                            # build the C++ scanner
+python3 -m unittest -v tests/test_core.py  # includes a C++ vs Python parity test
+STARKCLEAN_NATIVE=0 python3 -m unittest tests/test_core.py
 ```
 
 ## License

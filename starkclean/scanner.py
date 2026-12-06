@@ -32,25 +32,19 @@ class ScanCancelled(Exception):
     pass
 
 
-class Node:
-    """A file or directory. Root node's name is its absolute path."""
+# Optional C++ backend (native/walker.cpp). STARKCLEAN_NATIVE=0 disables it.
+_native = None
+if os.environ.get("STARKCLEAN_NATIVE", "1") != "0":
+    try:
+        from . import _native
+    except ImportError:
+        _native = None
 
-    __slots__ = ("name", "parent", "size", "asize", "mtime", "newest", "kind",
-                 "children", "files", "dirs", "ino", "gone")
 
-    def __init__(self, name, parent, kind):
-        self.name = name
-        self.parent = parent
-        self.kind = kind          # 'd' dir, 'f' regular file, 'l' symlink, 'o' other
-        self.size = 0             # disk usage in bytes (st_blocks * 512), hardlinks counted once
-        self.asize = 0            # apparent size in bytes
-        self.mtime = 0.0
-        self.newest = 0.0         # newest mtime in subtree
-        self.children = [] if kind == "d" else None
-        self.files = 0
-        self.dirs = 0
-        self.ino = 0              # inode, set only for multiply-linked files
-        self.gone = False
+class _NodeAPI:
+    """Methods shared by the C-backed and pure-Python node classes."""
+
+    __slots__ = ()
 
     @property
     def is_dir(self):
@@ -72,6 +66,47 @@ class Node:
 
     def __repr__(self):
         return f"<Node {self.path()} {self.size}>"
+
+
+if _native is not None:
+    class Node(_native.NodeBase, _NodeAPI):
+        """A file or directory, stored in a C struct. Root node's name is its absolute path.
+
+        Fields: name, parent, kind ('d' dir, 'f' file, 'l' symlink, 'o' other), size (disk
+        usage, hard links counted once), asize (apparent size), mtime, newest (newest mtime
+        in subtree), children (list, or None for non-directories), files, dirs, ino, gone.
+        """
+
+        __slots__ = ()
+else:
+    class Node(_NodeAPI):
+        """A file or directory. Root node's name is its absolute path."""
+
+        __slots__ = ("name", "parent", "size", "asize", "mtime", "newest", "kind",
+                     "children", "files", "dirs", "ino", "gone")
+
+        def __init__(self, name, parent, kind):
+            self.name = name
+            self.parent = parent
+            self.kind = kind          # 'd' dir, 'f' regular file, 'l' symlink, 'o' other
+            self.size = 0             # disk usage (st_blocks * 512), hard links counted once
+            self.asize = 0            # apparent size in bytes
+            self.mtime = 0.0
+            self.newest = 0.0         # newest mtime in subtree
+            self.children = [] if kind == "d" else None
+            self.files = 0
+            self.dirs = 0
+            self.ino = 0              # inode, set only for multiply-linked files
+            self.gone = False
+
+
+def default_backend():
+    if _native is not None:
+        return "native"
+    return "find" if shutil.which("find") else "python"
+
+
+_TAR_LIKE = {e for base in ("gz", "xz", "bz2", "zst") for e in (base, base.upper())}
 
 
 class ScanStats:
@@ -98,19 +133,36 @@ class ScanResult:
         self.top_files = []
         self.seen_inodes = set()
         self.prune = set()
+        self.backend = "python"
         self.compute_summary()
 
     def compute_summary(self):
-        self.files = [f for f in self.files if not f.gone]
-        types = {}
-        for f in self.files:
-            cat = category_of(f.name)
-            t = types.get(cat)
+        self.files = files = [f for f in self.files if not f.gone]
+        # Group by raw extension first (few distinct values), then map to categories.
+        by_ext = {}
+        get = by_ext.get
+        tar_like = _TAR_LIKE
+        for f in files:
+            name = f.name
+            i = name.rfind(".")
+            ext = name[i + 1:] if i > 0 else ""
+            if ext in tar_like and name[:i].lower().endswith(".tar"):
+                ext = "tar"
+            t = get(ext)
             if t is None:
-                types[cat] = [f.size, 1]
+                by_ext[ext] = [f.size, 1]
             else:
                 t[0] += f.size
                 t[1] += 1
+        types = {}
+        for ext, (size, count) in by_ext.items():
+            cat = category_of("x." + ext) if ext else "Other"
+            t = types.get(cat)
+            if t is None:
+                types[cat] = [size, count]
+            else:
+                t[0] += size
+                t[1] += count
         self.types = types
         self.top_files = heapq.nlargest(12, self.files, key=lambda f: f.asize)
 
@@ -185,7 +237,8 @@ def _glob_escape(p):
     return "".join("\\" + ch if ch in "\\*?[]" else ch for ch in p)
 
 
-def scan(root_path, stats=None, cancel=None, one_fs=False, workers=None, use_find=True):
+def scan(root_path, stats=None, cancel=None, one_fs=False, workers=None, use_find=True,
+         backend=None):
     """Scan root_path and return a ScanResult. Never follows symlinks.
 
     The top two levels are listed in Python; each deeper subtree is walked by a
@@ -198,6 +251,13 @@ def scan(root_path, stats=None, cancel=None, one_fs=False, workers=None, use_fin
     if not stat.S_ISDIR(st.st_mode):
         raise NotADirectoryError(root_path)
     mounts = read_mounts()
+    if backend is None:
+        backend = default_backend() if use_find else "python"
+    if backend == "native":
+        if _native is None:
+            raise RuntimeError("native backend not built (run native/build.sh)")
+        return _scan_native(root_path, st, mounts, stats, cancel, one_fs, workers, t0)
+    use_find = backend == "find"
 
     root = Node(root_path, None, "d")
     root.mtime = root.newest = st.st_mtime
@@ -420,7 +480,40 @@ def scan(root_path, stats=None, cancel=None, one_fs=False, workers=None, use_fin
             p.newest = d.newest
 
     res = ScanResult(root, files, errors, skipped, time.time() - t0, one_fs)
+    res.backend = backend
     res.seen_inodes = seen_inodes
+    res.prune = prune
+    return res
+
+
+def _scan_native(root_path, st, mounts, stats, cancel, one_fs, workers, t0):
+    """Walk with the C++ extension: parallel openat/fstatat, tree built in C."""
+    prune = _prune_set(root_path, mounts, one_fs, st.st_dev)
+    threads = workers or min(32, max(4, (os.cpu_count() or 4) * 2))
+    walker = _native.Walker(root_path, sorted(prune), one_fs, threads, Node)
+    done = threading.Event()
+
+    def poll():
+        while not done.wait(0.1):
+            (stats.files, stats.dirs, stats.bytes, stats.errors,
+             stats.current) = walker.progress()
+            if cancel is not None and cancel.is_set():
+                walker.cancel()
+
+    poller = threading.Thread(target=poll, daemon=True)
+    poller.start()
+    try:
+        root, files, errors, skipped, links = walker.run()
+    finally:
+        done.set()
+        poller.join()
+    if root is None or (cancel is not None and cancel.is_set()):
+        raise ScanCancelled()
+    skipped = [(p, "system virtual folder" if p in ALWAYS_SKIP else
+                f"mount point ({mounts.get(p, 'other filesystem')})") for p in skipped]
+    res = ScanResult(root, files, errors, skipped, time.time() - t0, one_fs)
+    res.backend = "native"
+    res.seen_inodes = links
     res.prune = prune
     return res
 

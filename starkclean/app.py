@@ -628,7 +628,9 @@ class Window(Adw.ApplicationWindow):
         root = r.root
         self.ov_title.set_text(root.name)
         mode = "one filesystem" if r.one_fs else "all filesystems"
-        self.ov_sub.set_text(f"Scanned in {r.duration:.1f} s  ·  {mode}  ·  "
+        engine = {"native": "C++ scanner", "find": "find scanner"}.get(r.backend,
+                                                                       "Python scanner")
+        self.ov_sub.set_text(f"Scanned in {r.duration:.1f} s with the {engine}  ·  {mode}  ·  "
                              f"{len(r.skipped)} mount points skipped")
         clear_box(self.ov_stats)
         safe = sum(s.size for s in self.suggs if s.risk == suggestions.SAFE)

@@ -47,6 +47,9 @@
   </screenshots>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.1.0" date="2026-12-06">
+      <description><p>New C++ scanner: about 3 times faster on large folders.</p></description>
+    </release>
     <release version="1.0.0" date="2026-12-06"/>
   </releases>
 </component>

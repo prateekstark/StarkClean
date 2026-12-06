@@ -44,6 +44,19 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(a.root.dirs, b.root.dirs)
         self.assertEqual(sorted(f.path() for f in a.files), sorted(f.path() for f in b.files))
 
+    @unittest.skipIf(scanner._native is None, "C++ module not built (native/build.sh)")
+    def test_native_matches_python(self):
+        a = scanner.scan(self.d, backend="python")
+        b = scanner.scan(self.d, backend="native")
+        self.assertEqual((a.root.size, a.root.asize, a.root.files, a.root.dirs),
+                         (b.root.size, b.root.asize, b.root.files, b.root.dirs))
+        key = lambda f: (f.path(), f.asize, f.mtime, f.kind)  # noqa: E731
+        self.assertEqual(sorted(map(key, a.files)), sorted(map(key, b.files)))
+        self.assertEqual(sorted(a.errors), sorted(b.errors))
+        n = b.find(os.path.join(self.d, "a"))
+        self.assertIsInstance(n, scanner.Node)
+        self.assertEqual(n.path(), os.path.join(self.d, "a"))
+
     def test_scan_totals_and_symlinks(self):
         r = scanner.scan(self.d)
         self.assertEqual(r.root.files, 8)  # 7 regular files + 1 symlink

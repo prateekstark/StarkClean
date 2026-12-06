@@ -34,6 +34,18 @@ then
     exit 1
 fi
 
+# Compile the C++ scanner when a compiler and Python headers are available.
+if command -v g++ >/dev/null && python3 -c 'import sysconfig, os, sys; sys.exit(not os.path.exists(os.path.join(sysconfig.get_paths()["include"], "Python.h")))'; then
+    if "$SRC/native/build.sh" >/dev/null 2>&1; then
+        echo "Built the C++ scanner."
+    else
+        echo "C++ scanner failed to build; using the slower find-based scanner."
+    fi
+else
+    echo "No g++/python3-dev: using the slower find-based scanner."
+    echo "  (sudo apt install g++ python3-dev, then rerun ./install.sh for the C++ scanner)"
+fi
+
 mkdir -p "$LIB" "$(dirname "$BIN")" "$(dirname "$DESKTOP")" "$(dirname "$ICON")"
 rm -rf "$LIB/starkclean"
 cp -r "$SRC/starkclean" "$LIB/"
