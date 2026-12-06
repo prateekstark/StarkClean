@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1c71d8"/>
+      <stop offset="1" stop-color="#26a269"/>
+    </linearGradient>
+    <linearGradient id="shine" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.25"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#bg)"/>
+  <rect x="8" y="8" width="112" height="56" rx="26" fill="url(#shine)"/>
+  <!-- usage donut -->
+  <g transform="translate(58 66)" fill="none" stroke-width="15">
+    <circle r="30" stroke="#ffffff" stroke-opacity="0.25"/>
+    <path d="M0 -30 A30 30 0 0 1 28.53 9.27" stroke="#ffffff"/>
+    <path d="M28.53 9.27 A30 30 0 0 1 -9.27 28.53" stroke="#f6d32d"/>
+  </g>
+  <!-- sparkle (clean) -->
+  <path d="M98 22 L102 34 L114 38 L102 42 L98 54 L94 42 L82 38 L94 34 Z" fill="#ffffff"/>
+  <path d="M104 72 L106 78 L112 80 L106 82 L104 88 L102 82 L96 80 L102 78 Z" fill="#ffffff" fill-opacity="0.85"/>
+</svg>

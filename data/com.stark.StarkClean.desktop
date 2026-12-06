@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=StarkClean
+GenericName=Disk Usage Analyzer & Cleaner
+Comment=See what uses your disk, find duplicates and old files, and clean up safely
+Exec=starkclean %f
+Icon=com.stark.StarkClean
+Terminal=false
+Categories=GTK;GNOME;System;Filesystem;
+Keywords=disk;usage;space;clean;cleaner;duplicate;ncdu;storage;large;files;
+StartupNotify=true
