@@ -14,6 +14,11 @@ ICON="$PREFIX/icons/hicolor/scalable/apps/$APP_ID.svg"
 
 if [[ "${1:-}" == "--remove" ]]; then
     rm -rf "$LIB" "$BIN" "$DESKTOP" "$ICON"
+    rmdir "$(dirname "$ICON")" "$(dirname "$(dirname "$ICON")")" 2>/dev/null || true
+    # Older versions created a user icon cache; refresh it so it does not list our icon.
+    if [[ -f "$PREFIX/icons/hicolor/icon-theme.cache" ]]; then
+        gtk4-update-icon-cache -q -t -f "$PREFIX/icons/hicolor" 2>/dev/null || true
+    fi
     update-desktop-database "$PREFIX/applications" 2>/dev/null || true
     echo "StarkClean removed."
     exit 0
@@ -58,7 +63,11 @@ chmod +x "$BIN"
 sed "s|^Exec=.*|Exec=$BIN %f|" "$SRC/data/$APP_ID.desktop" > "$DESKTOP"
 cp "$SRC/data/$APP_ID.svg" "$ICON"
 update-desktop-database "$PREFIX/applications" 2>/dev/null || true
-gtk4-update-icon-cache -q -t -f "$PREFIX/icons/hicolor" 2>/dev/null || true
+# No icon cache for the user folder: GTK scans it directly, and a cache would go stale
+# when other apps (e.g. browser web apps) add icons without updating it.
+if [[ -f "$PREFIX/icons/hicolor/icon-theme.cache" ]]; then
+    gtk4-update-icon-cache -q -t -f "$PREFIX/icons/hicolor" 2>/dev/null || true
+fi
 
 echo "StarkClean installed."
 echo "  Launch from the app grid, or run: starkclean [FOLDER]"
