@@ -13,7 +13,7 @@
   <img alt="Platform" src="https://img.shields.io/badge/platform-Ubuntu%20%7C%20GNOME-E95420?logo=ubuntu&logoColor=white">
   <img alt="GTK" src="https://img.shields.io/badge/GTK-4-4A86CF?logo=gtk&logoColor=white">
   <img alt="libadwaita" src="https://img.shields.io/badge/libadwaita-%E2%89%A51.6-3584e4">
-  <img alt="Python" src="https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white">
+  <img alt="Python" src="https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-green">
 </p>
 
@@ -73,21 +73,35 @@
 
 ## Install
 
-**Requirements:** Ubuntu 25.04 or newer (or any distro with GTK 4 and libadwaita ≥ 1.6), Python 3.10+.
+**Requirements:** Ubuntu 25.04 or newer (or any distro with GTK 4 and libadwaita ≥ 1.6), Python 3.12+.
+
+### Option 1: `.deb` package (recommended)
+
+Download `starkclean_<version>_all.deb` from the
+[latest release](https://github.com/prateekstark/StarkClean/releases/latest), then:
+
+```bash
+sudo apt install ./starkclean_1.0.0_all.deb
+```
+
+apt installs the dependencies too. StarkClean then appears in the app grid and as the
+`starkclean` command. Remove it with `sudo apt remove starkclean`.
+
+### Option 2: from source, for your user only (no root)
 
 ```bash
 sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1
 git clone https://github.com/prateekstark/StarkClean.git
 cd StarkClean
-./install.sh
-```
-
-`install.sh` installs for your user only (no root): the app goes to `~/.local/share/starkclean`,
-the `starkclean` command to `~/.local/bin`, plus an app-grid entry and icon.
-
-```bash
+./install.sh            # app in ~/.local/share/starkclean, command in ~/.local/bin
 ./install.sh --remove   # uninstall
 ./starkclean.sh         # or run straight from the source folder, without installing
+```
+
+### Building the `.deb` yourself
+
+```bash
+packaging/build-deb.sh  # writes dist/starkclean_<version>_all.deb (needs only dpkg-deb)
 ```
 
 ## Usage
@@ -187,7 +201,8 @@ starkclean/
 ├── widgets.py      # donut chart, usage bars, ColumnView helpers
 └── app.py          # GTK4 / libadwaita UI
 tests/test_core.py  # backend tests (no GUI needed)
-data/               # .desktop file and app icon
+data/               # .desktop file, app icon, AppStream metainfo
+packaging/          # build-deb.sh
 ```
 
 ```bash

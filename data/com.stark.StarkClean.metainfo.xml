@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.stark.StarkClean</id>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <name>StarkClean</name>
+  <summary>See what fills your disk and clean it up safely</summary>
+  <description>
+    <p>
+      StarkClean is a disk usage analyzer and cleaner in the spirit of ncdu, with a native
+      GTK 4 and libadwaita interface.
+    </p>
+    <ul>
+      <li>Explorer that lists every folder sorted by disk usage</li>
+      <li>Overview with usage charts and a breakdown by file type</li>
+      <li>Large file finder with sorting and filtering</li>
+      <li>Exact duplicate finder (BLAKE2 content hashes, hard links ignored)</li>
+      <li>Files and folders that have not changed in years</li>
+      <li>Cleanup suggestions for caches, build artefacts, old downloads and more</li>
+      <li>Reads root-only folders on demand with one password prompt</li>
+      <li>Deletes to the Trash or permanently, with confirmation and on-disk checks</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">com.stark.StarkClean.desktop</launchable>
+  <url type="homepage">https://github.com/prateekstark/StarkClean</url>
+  <url type="bugtracker">https://github.com/prateekstark/StarkClean/issues</url>
+  <developer id="io.github.prateekstark">
+    <name>prateekstark</name>
+  </developer>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Overview of disk usage</caption>
+      <image>https://raw.githubusercontent.com/prateekstark/StarkClean/main/docs/screenshots/overview.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>ncdu-style explorer</caption>
+      <image>https://raw.githubusercontent.com/prateekstark/StarkClean/main/docs/screenshots/explorer.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Exact duplicates</caption>
+      <image>https://raw.githubusercontent.com/prateekstark/StarkClean/main/docs/screenshots/duplicates.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Cleanup suggestions</caption>
+      <image>https://raw.githubusercontent.com/prateekstark/StarkClean/main/docs/screenshots/cleanup.png</image>
+    </screenshot>
+  </screenshots>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="1.0.0" date="2026-12-06"/>
+  </releases>
+</component>
